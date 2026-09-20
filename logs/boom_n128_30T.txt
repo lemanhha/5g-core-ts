@@ -1,0 +1,36 @@
+/usr/local/lib/python3.12/dist-packages/gluonts/json.py:102: UserWarning: Using `json`-module for json-handling. Consider installing one of `orjson`, `ujson` to speed up serialization and deserialization.
+  warnings.warn(
+GlobalBest: selected candidate 'SignedMedian6' for the whole dataset (by aggregate validation MAE across all series).
+Aggregate benchmark results
+------------------------------------------------------------------------------------------------
+rank  model                         n          mae         rmse      smape       mase
+   1  Toto-2.0-4m              332544       0.1837       0.6133      33.53 119927.9871
+   2  V5G-Core-TS              332544       0.2092       0.6456      36.56 84110.8123
+   3  GlobalBest               332544       0.2183       0.6498      38.71 100588.6535
+   4  SimpleEnsembleWeighted   332544       0.2385       0.6236      49.68 7147154.2023
+   5  Naive                    332544       0.4252       0.8251     144.11 17576504.0049
+   6  LagRidge                 332544       0.4349       0.7958     149.32 21619485.9038
+   7  EventAwareRidge          332544       0.4349       0.7958     149.32 21619485.9038
+   8  SeasonalNaive            332544       0.5157       1.0178     149.59 17627667.7808
+
+Candidate selection frequency for V5G-Core-TS
+------------------------------------------------------------
+  SignedLast                     36  (28.12%)
+  SignedMedian12                 20  (15.62%)
+  SignedMedian3                  18  (14.06%)
+  SignedMedian6                  12  ( 9.38%)
+  SignedMedian24                  8  ( 6.25%)
+  SignedMean3                     8  ( 6.25%)
+  SignedMedian48                  7  ( 5.47%)
+  DenseSignedRidge50              4  ( 3.12%)
+  LongSignedRidge50               4  ( 3.12%)
+  SignedMedian288                 4  ( 3.12%)
+  SignedMean6                     2  ( 1.56%)
+  SignedMedian96                  2  ( 1.56%)
+  LongSignedRidge10               1  ( 0.78%)
+  DenseSignedRidge0.1             1  ( 0.78%)
+  SignedSeasonalMean2             1  ( 0.78%)
+
+Wrote: results/boom/n128_30T/benchmark_5gc_forecasting.csv
+Wrote: results/boom/n128_30T/benchmark_summary.md
+Wrote: results/boom/n128_30T/candidate_selection_frequency.csv

@@ -1,0 +1,28 @@
+/usr/local/lib/python3.12/dist-packages/gluonts/json.py:102: UserWarning: Using `json`-module for json-handling. Consider installing one of `orjson`, `ujson` to speed up serialization and deserialization.
+  warnings.warn(
+GlobalBest: selected candidate 'DenseSignedRidge50' for the whole dataset (by aggregate validation MAE across all series).
+Aggregate benchmark results
+------------------------------------------------------------------------------------------------
+rank  model                         n          mae         rmse      smape       mase
+   1  Toto-2.0-4m               73080       1.3684       2.0613      32.49     0.7267
+   2  GlobalBest                73080       1.4685       2.0836      34.71     0.8029
+   3  V5G-Core-TS               73080       1.4718       2.1265      31.05     0.8057
+   4  SimpleEnsembleWeighted    73080       1.6816       2.3198      37.48     0.8981
+   5  LagRidge                  73080       2.2473       3.0074      59.25     1.5422
+   6  EventAwareRidge           73080       2.2473       3.0074      59.25     1.5422
+   7  SeasonalNaive             73080       2.6298       3.5956      59.38     1.6961
+   8  Naive                     73080       3.0252       4.0279      65.28     1.9093
+
+Candidate selection frequency for V5G-Core-TS
+------------------------------------------------------------
+  DenseSignedRidge50              4  (28.57%)
+  DenseSignedRidge10              3  (21.43%)
+  DenseSignedRidge0.1             2  (14.29%)
+  LongSignedRidge50               2  (14.29%)
+  SignedSeasonal                  1  ( 7.14%)
+  DenseSignedRidge1               1  ( 7.14%)
+  SignedMedian24                  1  ( 7.14%)
+
+Wrote: results/ett/hourly/benchmark_5gc_forecasting.csv
+Wrote: results/ett/hourly/benchmark_summary.md
+Wrote: results/ett/hourly/candidate_selection_frequency.csv

@@ -1,0 +1,23 @@
+/usr/local/lib/python3.12/dist-packages/gluonts/json.py:102: UserWarning: Using `json`-module for json-handling. Consider installing one of `orjson`, `ujson` to speed up serialization and deserialization.
+  warnings.warn(
+GlobalBest: selected candidate 'SignedEventAwareRidge' for the whole dataset (by aggregate validation MAE across all series).
+Aggregate benchmark results
+------------------------------------------------------------------------------------------------
+rank  model                         n          mae         rmse      smape       mase
+   1  EventAwareRidge            7248       1.8179       2.3003      22.22     0.5132
+   2  V5G-Core-TS                7248       1.8179       2.3016      22.25     0.5136
+   3  GlobalBest                 7248       1.8179       2.3016      22.25     0.5136
+   4  LagRidge                   7248       2.0861       2.7086      23.67     0.5845
+   5  Toto-2.0-4m                7248       2.1960       2.8744      24.02     0.5957
+   6  SimpleEnsembleWeighted     7248       2.4242       3.0555      24.40     0.6300
+   7  Naive                      7248       3.2271       4.1062      31.59     0.8152
+   8  SeasonalNaive              7248       3.4878       4.6646      34.40     0.9364
+
+Candidate selection frequency for V5G-Core-TS
+------------------------------------------------------------
+  SignedEventAwareRidge           4  (100.00%)
+
+Wrote: results/synthetic/benchmark_5gc_forecasting.csv
+Wrote: results/synthetic/synthetic_5gc_timeseries.csv
+Wrote: results/synthetic/benchmark_summary.md
+Wrote: results/synthetic/candidate_selection_frequency.csv

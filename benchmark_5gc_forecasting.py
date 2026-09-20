@@ -5,6 +5,36 @@ This script is intentionally dependency-free so it can run on a clean Python
 installation. It compares simple baselines with a feasible 5G Core improvement:
 lag-based forecasting augmented with known operational covariates such as
 deploy, autoscale, failover/maintenance windows, and traffic-load forecasts.
+
+Changes in this revision (addressing PRICAI reviewer feedback)
+----------------------------------------------------------------
+1. Toto2Forecast no longer clips predictions to nonnegative values. The BOOM
+   CSV contains signed normalized targets, and clipping only Toto's output
+   while every router candidate preserves sign was an unfair comparison
+   (flagged by all four PRICAI reviewers).
+2. EventAwareRidge is now ALSO available as a candidate inside
+   ValidationRouterForecast (as "SignedEventAwareRidge"), activated only when
+   covariate_names is non-empty. Previously it was claimed as an integrated
+   component in the paper's Contributions but was never actually reachable
+   by the router (PRICAI reviewers 1 and 4). It remains available as a
+   separate standalone baseline too, for backward comparability.
+3. Two new baselines share the router's own candidate library
+   (_router_candidate_factories) so all three "routing-family" models are
+   directly comparable:
+     - GlobalBestForecast: picks ONE candidate for the WHOLE dataset (by
+       aggregate validation MAE across all series), then uses it everywhere.
+       Tests whether V5G-Core-TS's per-series routing beats one fixed model
+       for everyone.
+     - SimpleEnsembleForecast: fits every candidate per series and blends
+       their forecasts (uniform average or 1/ValMAE-weighted average)
+       instead of selecting a single winner. Tests whether routing's
+       argmin selection beats simply blending the same candidates.
+   Both were explicitly requested by PRICAI reviewers 1 and 4.
+4. Per-series rows for the router now record which candidate was selected
+   (MetricRow.extra), and a candidate-selection-frequency table is written
+   alongside the usual outputs, so readers can see what the router is
+   actually doing instead of only the aggregate MAE (PRICAI reviewers 1, 3,
+   and 4 all asked for this).
 """
 
 from __future__ import annotations
@@ -14,7 +44,10 @@ import csv
 import math
 import os
 import random
-from dataclasses import dataclass
+from collections import Counter
+
+import numpy as np
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -39,6 +72,7 @@ class MetricRow:
     rmse: float
     smape: float
     mase: float
+    extra: str = ""  # for router-family models: which candidate was selected/used
 
 
 def parse_timestamp(value: str) -> datetime:
@@ -286,77 +320,62 @@ def write_series_csv(series_list: Sequence[SeriesData], path: str) -> None:
                 )
 
 
-def solve_linear_system(matrix: List[List[float]], rhs: List[float]) -> List[float]:
-    n = len(rhs)
-    a = [row[:] + [rhs[i]] for i, row in enumerate(matrix)]
-    for col in range(n):
-        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
-        if abs(a[pivot][col]) < 1e-12:
-            a[pivot][col] = 1e-12
-        if pivot != col:
-            a[col], a[pivot] = a[pivot], a[col]
-        pivot_value = a[col][col]
-        for j in range(col, n + 1):
-            a[col][j] /= pivot_value
-        for row in range(n):
-            if row == col:
-                continue
-            factor = a[row][col]
-            if abs(factor) < 1e-18:
-                continue
-            for j in range(col, n + 1):
-                a[row][j] -= factor * a[col][j]
-    return [a[i][n] for i in range(n)]
-
-
 class StandardizedRidge:
+    """Standardized ridge regression: z-score features, then solve the
+    regularized normal equations (Z'Z + diag(EPS, alpha, alpha, ...)) beta =
+    Z'y, where Z = [1, standardized features]. This mirrors the original
+    hand-rolled Gaussian-elimination version's math exactly (same
+    standardization, same regularization pattern -- intercept regularized
+    only by EPS for numerical stability, every other coefficient by alpha),
+    but delegates standardization and the linear solve to NumPy's BLAS-backed
+    routines instead of pure-Python loops. This is the actual bottleneck fix
+    for training speed: per-series/per-candidate matrices here are small
+    (tens of features), so a GPU would not meaningfully help (transfer
+    overhead per tiny matrix can exceed the compute saved) -- vectorized CPU
+    BLAS via NumPy is the right lever, and it works identically whether the
+    benchmark runs locally or on a Colab CPU/GPU runtime (NumPy needs no
+    GPU). Toto2Forecast remains the only genuinely GPU-accelerated model.
+    """
+
     def __init__(self, alpha: float = 1.0) -> None:
         self.alpha = alpha
-        self.means: List[float] = []
-        self.stds: List[float] = []
-        self.beta: List[float] = []
+        self.mean_: Optional["np.ndarray"] = None
+        self.std_: Optional["np.ndarray"] = None
+        self.beta_: Optional["np.ndarray"] = None
         self.fallback = 0.0
 
     def fit(self, x_rows: Sequence[Sequence[float]], y_values: Sequence[float]) -> None:
         if not x_rows or not y_values:
             self.fallback = 0.0
-            self.beta = []
+            self.beta_ = None
             return
-        self.fallback = mean(y_values)
-        n_features = len(x_rows[0])
-        self.means = []
-        self.stds = []
-        for j in range(n_features):
-            column = [row[j] for row in x_rows]
-            col_mean = mean(column)
-            variance = mean([(value - col_mean) ** 2 for value in column])
-            std = math.sqrt(max(variance, EPS))
-            self.means.append(col_mean)
-            self.stds.append(std)
+        x = np.asarray(x_rows, dtype=np.float64)
+        y = np.asarray(y_values, dtype=np.float64)
+        self.fallback = float(y.mean())
 
-        size = n_features + 1
-        xtx = [[0.0 for _ in range(size)] for _ in range(size)]
-        xty = [0.0 for _ in range(size)]
-        for row, y in zip(x_rows, y_values):
-            z = [1.0] + [(row[j] - self.means[j]) / self.stds[j] for j in range(n_features)]
-            for i in range(size):
-                xty[i] += z[i] * y
-                zi = z[i]
-                for j in range(size):
-                    xtx[i][j] += zi * z[j]
-        for i in range(1, size):
-            xtx[i][i] += self.alpha
-        xtx[0][0] += EPS
+        variance = x.var(axis=0)  # population variance, matches mean((v - mean)^2)
+        self.std_ = np.sqrt(np.maximum(variance, EPS))
+        self.mean_ = x.mean(axis=0)
+
+        z = np.hstack([np.ones((x.shape[0], 1)), (x - self.mean_) / self.std_])
+        n_features_plus1 = z.shape[1]
+        reg_diag = np.empty(n_features_plus1, dtype=np.float64)
+        reg_diag[0] = EPS  # intercept: tiny ridge for numerical stability only
+        reg_diag[1:] = self.alpha  # every real feature: full ridge penalty
+
+        xtx = z.T @ z + np.diag(reg_diag)
+        xty = z.T @ y
         try:
-            self.beta = solve_linear_system(xtx, xty)
-        except Exception:
-            self.beta = []
+            self.beta_ = np.linalg.solve(xtx, xty)
+        except np.linalg.LinAlgError:
+            self.beta_ = None
 
     def predict(self, row: Sequence[float]) -> float:
-        if not self.beta:
+        if self.beta_ is None:
             return self.fallback
-        z = [1.0] + [(row[j] - self.means[j]) / self.stds[j] for j in range(len(row))]
-        return sum(coef * value for coef, value in zip(self.beta, z))
+        r = np.asarray(row, dtype=np.float64)
+        z = np.concatenate(([1.0], (r - self.mean_) / self.std_))
+        return float(z @ self.beta_)
 
 
 class ForecastModel:
@@ -575,29 +594,103 @@ class DenseSignedRidgeForecast(ForecastModel):
         return features
 
 
-class ValidationRouterForecast(ForecastModel):
-    name = "DREAM-TS+Calibrated"
+def _router_candidate_factories(
+    seasonal_period: int,
+    preset: str,
+    covariate_names: Sequence[str] = (),
+    alpha: float = 2.0,
+) -> List[Tuple[str, callable]]:
+    """Shared candidate library used by ValidationRouterForecast,
+    GlobalBestForecast, and SimpleEnsembleForecast, so all three
+    routing-family models draw candidates from the exact same pool and are
+    directly comparable.
 
-    def __init__(self, seasonal_period: int, alpha: float, validation_ratio: float = 0.25, preset: str = "full") -> None:
+    SignedEventAwareRidge is only added when covariate_names is non-empty
+    (i.e. only for the synthetic 5G Core dataset today, since BOOM/ETT do not
+    carry operational covariates). This is what makes EventAwareRidge an
+    actual router candidate instead of only a standalone baseline.
+    """
+    dense_lags = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 36, 48, 72, 96, 144, seasonal_period]
+    long_lags = [1, 2, 3, 6, 12, 24, seasonal_period, seasonal_period * 2, seasonal_period * 3]
+    factories: List[Tuple[str, callable]] = [
+        ("SignedLast", lambda: SimpleStatForecast("SignedLast", "last", 1, seasonal_period)),
+        ("SignedZero", lambda: SimpleStatForecast("SignedZero", "zero", 1, seasonal_period)),
+        ("SignedSeasonal", lambda: SimpleStatForecast("SignedSeasonal", "seasonal", 1, seasonal_period)),
+        ("SignedSeasonalMean2", lambda: SimpleStatForecast("SignedSeasonalMean2", "seasonal_mean", 2, seasonal_period)),
+    ]
+    for window in (3, 6, 12, 24, 48, 96, 288):
+        factories.append((f"SignedMean{window}", lambda w=window: SimpleStatForecast(f"SignedMean{w}", "mean", w, seasonal_period)))
+        factories.append((f"SignedMedian{window}", lambda w=window: SimpleStatForecast(f"SignedMedian{w}", "median", w, seasonal_period)))
+    if preset != "fast":
+        for a in (0.1, 1.0, 10.0, 50.0):
+            factories.append((f"DenseSignedRidge{a:g}", lambda av=a: DenseSignedRidgeForecast(f"DenseSignedRidge{av:g}", dense_lags, seasonal_period, av)))
+        for a in (0.1, 1.0, 10.0, 50.0):
+            factories.append((f"LongSignedRidge{a:g}", lambda av=a: DenseSignedRidgeForecast(f"LongSignedRidge{av:g}", long_lags, seasonal_period, av)))
+    if covariate_names:
+        factories.append(
+            (
+                "SignedEventAwareRidge",
+                lambda: DirectRidgeForecast(
+                    name="SignedEventAwareRidge",
+                    lags=dense_lags,
+                    seasonal_period=seasonal_period,
+                    covariate_names=covariate_names,
+                    use_covariates=True,
+                    alpha=alpha,
+                ),
+            )
+        )
+    return factories
+
+
+def _candidate_validation_mae(model: ForecastModel, series: SeriesData, start: int, end: int, horizon: int) -> float:
+    errors: List[float] = []
+    stride = max(1, horizon)
+    for origin in range(start, end - horizon, stride):
+        forecast = model.forecast(series, origin, horizon)
+        for h in range(1, horizon + 1):
+            errors.append(abs(forecast[h - 1] - series.y[origin + h]))
+    return mean(errors) if errors else float("inf")
+
+
+def _router_validation_split(train_end: int, horizon: int, validation_ratio: float) -> Tuple[int, int]:
+    """Shared fit_end/validation_start computation used by every routing-family
+    model, matching the formulas described in the paper (V, t_fit)."""
+    val_size = max(horizon * 8, int(train_end * validation_ratio))
+    fit_end = max(horizon * 4, train_end - val_size)
+    fit_end = min(fit_end, train_end - horizon - 1)
+    validation_start = max(fit_end - 1, 0)
+    return fit_end, validation_start
+
+
+class ValidationRouterForecast(ForecastModel):
+    name = "V5G-Core-TS"
+
+    def __init__(
+        self,
+        seasonal_period: int,
+        alpha: float,
+        validation_ratio: float = 0.25,
+        preset: str = "full",
+        covariate_names: Sequence[str] = (),
+    ) -> None:
         self.seasonal_period = seasonal_period
         self.alpha = alpha
         self.validation_ratio = validation_ratio
         self.preset = preset
+        self.covariate_names = list(covariate_names)
         self.selected_name = ""
         self.selected_model: Optional[ForecastModel] = None
 
     def fit(self, series: SeriesData, train_end: int, horizon: int) -> None:
-        val_size = max(horizon * 8, int(train_end * self.validation_ratio))
-        fit_end = max(horizon * 4, train_end - val_size)
-        fit_end = min(fit_end, train_end - horizon - 1)
-        validation_start = max(fit_end - 1, 0)
+        fit_end, validation_start = _router_validation_split(train_end, horizon, self.validation_ratio)
         factories = self._candidate_factories()
         best_name = ""
         best_mae = float("inf")
         for name, factory in factories:
             model = factory()
             model.fit(series, fit_end, horizon)
-            mae = self._validation_mae(model, series, validation_start, train_end, horizon)
+            mae = _candidate_validation_mae(model, series, validation_start, train_end, horizon)
             if mae < best_mae:
                 best_mae = mae
                 best_name = name
@@ -613,33 +706,169 @@ class ValidationRouterForecast(ForecastModel):
         return self.selected_model.forecast(series, origin, horizon)
 
     def _candidate_factories(self) -> List[Tuple[str, callable]]:
-        dense_lags = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 36, 48, 72, 96, 144, self.seasonal_period]
-        long_lags = [1, 2, 3, 6, 12, 24, self.seasonal_period, self.seasonal_period * 2, self.seasonal_period * 3]
-        factories: List[Tuple[str, callable]] = [
-            ("SignedLast", lambda: SimpleStatForecast("SignedLast", "last", 1, self.seasonal_period)),
-            ("SignedZero", lambda: SimpleStatForecast("SignedZero", "zero", 1, self.seasonal_period)),
-            ("SignedSeasonal", lambda: SimpleStatForecast("SignedSeasonal", "seasonal", 1, self.seasonal_period)),
-            ("SignedSeasonalMean2", lambda: SimpleStatForecast("SignedSeasonalMean2", "seasonal_mean", 2, self.seasonal_period)),
-        ]
-        for window in (3, 6, 12, 24, 48, 96, 288):
-            factories.append((f"SignedMean{window}", lambda w=window: SimpleStatForecast(f"SignedMean{w}", "mean", w, self.seasonal_period)))
-            factories.append((f"SignedMedian{window}", lambda w=window: SimpleStatForecast(f"SignedMedian{w}", "median", w, self.seasonal_period)))
-        if self.preset != "fast":
-            for alpha in (0.1, 1.0, 10.0, 50.0):
-                factories.append((f"DenseSignedRidge{alpha:g}", lambda a=alpha: DenseSignedRidgeForecast(f"DenseSignedRidge{a:g}", dense_lags, self.seasonal_period, a)))
-            for alpha in (0.1, 1.0, 10.0, 50.0):
-                factories.append((f"LongSignedRidge{alpha:g}", lambda a=alpha: DenseSignedRidgeForecast(f"LongSignedRidge{a:g}", long_lags, self.seasonal_period, a)))
-        return factories
+        return _router_candidate_factories(self.seasonal_period, self.preset, self.covariate_names, self.alpha)
 
-    @staticmethod
-    def _validation_mae(model: ForecastModel, series: SeriesData, start: int, end: int, horizon: int) -> float:
-        errors: List[float] = []
-        stride = max(1, horizon)
-        for origin in range(start, end - horizon, stride):
-            forecast = model.forecast(series, origin, horizon)
-            for h in range(1, horizon + 1):
-                errors.append(abs(forecast[h - 1] - series.y[origin + h]))
-        return mean(errors) if errors else float("inf")
+
+class GlobalBestForecast(ForecastModel):
+    """Selects ONE candidate for the ENTIRE dataset (not per series), chosen
+    by aggregate validation MAE across all series (see
+    select_global_best_candidate). Directly tests whether V5G-Core-TS's
+    per-series routing beats using one fixed model for every series --
+    requested by PRICAI reviewers 1 and 4.
+
+    The dataset-wide choice must be computed once, before per-series
+    fitting, via select_global_best_candidate(); set_global_choice() then
+    injects that choice into every per-series instance.
+    """
+
+    name = "GlobalBest"
+
+    def __init__(
+        self,
+        seasonal_period: int,
+        alpha: float,
+        preset: str = "full",
+        covariate_names: Sequence[str] = (),
+    ) -> None:
+        self.seasonal_period = seasonal_period
+        self.alpha = alpha
+        self.preset = preset
+        self.covariate_names = list(covariate_names)
+        self.chosen_name: Optional[str] = None
+        self.selected_model: Optional[ForecastModel] = None
+
+    def set_global_choice(self, chosen_name: str) -> None:
+        self.chosen_name = chosen_name
+
+    def fit(self, series: SeriesData, train_end: int, horizon: int) -> None:
+        if self.chosen_name is None:
+            raise RuntimeError("GlobalBestForecast requires set_global_choice() before fit().")
+        factories = dict(_router_candidate_factories(self.seasonal_period, self.preset, self.covariate_names, self.alpha))
+        self.selected_model = factories[self.chosen_name]()
+        self.selected_model.fit(series, train_end, horizon)
+
+    def forecast(self, series: SeriesData, origin: int, horizon: int) -> List[float]:
+        if self.selected_model is None:
+            return [series.y[origin]] * horizon
+        return self.selected_model.forecast(series, origin, horizon)
+
+
+def select_global_best_candidate(
+    series_list: Sequence[SeriesData],
+    seasonal_period: int,
+    alpha: float,
+    preset: str,
+    covariate_names: Sequence[str],
+    validation_ratio: float,
+    horizon: int,
+    train_ratio: float,
+) -> str:
+    """Aggregate validation MAE per candidate across ALL series (weighted by
+    number of validation predictions), then return the single best
+    candidate name -- the "one model for everyone" baseline against
+    per-series routing."""
+    factories = _router_candidate_factories(seasonal_period, preset, covariate_names, alpha)
+    total_error: Dict[str, float] = {name: 0.0 for name, _ in factories}
+    total_count: Dict[str, int] = {name: 0 for name, _ in factories}
+
+    for series in series_list:
+        n = len(series.y)
+        train_end = int(n * train_ratio)
+        if train_end <= seasonal_period + horizon:
+            continue
+        fit_end, validation_start = _router_validation_split(train_end, horizon, validation_ratio)
+        if fit_end <= 0:
+            continue
+        for name, factory in factories:
+            model = factory()
+            try:
+                model.fit(series, fit_end, horizon)
+            except Exception:
+                continue
+            stride = max(1, horizon)
+            for origin in range(validation_start, train_end - horizon, stride):
+                try:
+                    forecast = model.forecast(series, origin, horizon)
+                except Exception:
+                    continue
+                for h in range(1, horizon + 1):
+                    total_error[name] += abs(forecast[h - 1] - series.y[origin + h])
+                    total_count[name] += 1
+
+    best_name = ""
+    best_mae = float("inf")
+    for name in total_count:
+        if total_count[name] == 0:
+            continue
+        mae = total_error[name] / total_count[name]
+        if mae < best_mae:
+            best_mae = mae
+            best_name = name
+    if not best_name:
+        best_name = factories[0][0]
+    return best_name
+
+
+class SimpleEnsembleForecast(ForecastModel):
+    """Fits every candidate in the router's own candidate library per series,
+    then BLENDS their forecasts instead of selecting a single winner.
+    weighting="uniform" averages all candidates equally; weighting=
+    "inverse_mae" weights each candidate by 1/ValMAE (candidates that
+    validated better on this series count more). Tests whether routing's
+    per-series argmin selection actually beats simply blending the same
+    candidate pool -- requested by PRICAI reviewers 1 and 4.
+    """
+
+    def __init__(
+        self,
+        seasonal_period: int,
+        alpha: float,
+        validation_ratio: float = 0.25,
+        preset: str = "full",
+        covariate_names: Sequence[str] = (),
+        weighting: str = "inverse_mae",
+    ) -> None:
+        self.seasonal_period = seasonal_period
+        self.alpha = alpha
+        self.validation_ratio = validation_ratio
+        self.preset = preset
+        self.covariate_names = list(covariate_names)
+        self.weighting = weighting
+        self.name = "SimpleEnsembleUniform" if weighting == "uniform" else "SimpleEnsembleWeighted"
+        self.fitted_models: List[ForecastModel] = []
+        self.weights: List[float] = []
+
+    def fit(self, series: SeriesData, train_end: int, horizon: int) -> None:
+        fit_end, validation_start = _router_validation_split(train_end, horizon, self.validation_ratio)
+        factories = _router_candidate_factories(self.seasonal_period, self.preset, self.covariate_names, self.alpha)
+
+        val_maes: List[float] = []
+        for _, factory in factories:
+            val_model = factory()
+            val_model.fit(series, fit_end, horizon)
+            val_maes.append(_candidate_validation_mae(val_model, series, validation_start, train_end, horizon))
+
+        if self.weighting == "uniform":
+            weights = [1.0 for _ in val_maes]
+        else:
+            weights = [1.0 / max(m, EPS) if math.isfinite(m) else 0.0 for m in val_maes]
+        total_weight = sum(weights) or 1.0
+        self.weights = [w / total_weight for w in weights]
+
+        self.fitted_models = []
+        for _, factory in factories:
+            model = factory()
+            model.fit(series, train_end, horizon)
+            self.fitted_models.append(model)
+
+    def forecast(self, series: SeriesData, origin: int, horizon: int) -> List[float]:
+        if not self.fitted_models:
+            return [series.y[origin]] * horizon
+        all_preds = [model.forecast(series, origin, horizon) for model in self.fitted_models]
+        combined: List[float] = []
+        for h in range(horizon):
+            combined.append(sum(w * preds[h] for w, preds in zip(self.weights, all_preds)))
+        return combined
 
 
 class Toto2Forecast(ForecastModel):
@@ -681,7 +910,11 @@ class Toto2Forecast(ForecastModel):
             )
         median_idx = 4 if getattr(quantiles, "shape", [0])[0] > 4 else 0
         predictions = quantiles[median_idx, 0, 0, :horizon].detach().cpu().tolist()
-        return [max(0.0, float(value)) for value in predictions]
+        # NOTE: no longer clipped to nonnegative. BOOM/synthetic targets are
+        # signed normalized values; clipping only Toto's output while every
+        # router candidate preserves sign was an unfair comparison flagged
+        # by all four PRICAI reviewers.
+        return [float(value) for value in predictions]
 
     def _ensure_model(self) -> Tuple[object, object, object]:
         try:
@@ -721,6 +954,7 @@ def compute_metrics(
     predictions: Sequence[float],
     y_train: Sequence[float],
     seasonal_period: int,
+    extra: str = "",
 ) -> MetricRow:
     errors = [pred - actual for pred, actual in zip(predictions, actuals)]
     abs_errors = [abs(error) for error in errors]
@@ -738,6 +972,7 @@ def compute_metrics(
         rmse=math.sqrt(mean(squared_errors)),
         smape=mean(smape_terms),
         mase=mean(abs_errors) / denom,
+        extra=extra,
     )
 
 
@@ -763,6 +998,27 @@ def aggregate_metrics(rows: Sequence[MetricRow]) -> List[MetricRow]:
         )
     aggregated.sort(key=lambda row: row.mae)
     return aggregated
+
+
+def candidate_selection_frequency(rows: Sequence[MetricRow], model_name: str) -> List[Tuple[str, int, float]]:
+    """Tabulate how often each candidate was selected/used by a router-family
+    model (identified via MetricRow.extra), across all per-series rows for
+    that model. Returns (candidate_name, count, percentage) sorted by count
+    descending."""
+    counts = Counter(row.extra for row in rows if row.model == model_name and row.extra)
+    total = sum(counts.values())
+    if total == 0:
+        return []
+    return [(name, count, 100.0 * count / total) for name, count in counts.most_common()]
+
+
+def write_candidate_frequency_csv(rows: Sequence[MetricRow], model_names: Sequence[str], path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["model", "candidate", "count", "percentage"])
+        for model_name in model_names:
+            for candidate, count, pct in candidate_selection_frequency(rows, model_name):
+                writer.writerow([model_name, candidate, count, f"{pct:.2f}"])
 
 
 def benchmark_series(
@@ -798,6 +1054,9 @@ def benchmark_series(
             for h in range(1, horizon + 1):
                 actuals.append(series.y[origin + h])
                 predictions.append(forecast[h - 1])
+        # Router-family models expose which candidate they selected/used per
+        # series, for the candidate-selection-frequency table.
+        extra = getattr(model, "selected_name", "") or getattr(model, "chosen_name", "") or ""
         rows.append(
             compute_metrics(
                 model_name=model.name,
@@ -806,6 +1065,7 @@ def benchmark_series(
                 predictions=predictions,
                 y_train=series.y[:train_end],
                 seasonal_period=seasonal_period,
+                extra=extra,
             )
         )
     return rows
@@ -814,7 +1074,7 @@ def benchmark_series(
 def write_results_csv(rows: Sequence[MetricRow], path: str) -> None:
     with open(path, "w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["model", "series_id", "n_predictions", "mae", "rmse", "smape", "mase"])
+        writer.writerow(["model", "series_id", "n_predictions", "mae", "rmse", "smape", "mase", "selected_candidate"])
         for row in rows:
             writer.writerow(
                 [
@@ -825,6 +1085,7 @@ def write_results_csv(rows: Sequence[MetricRow], path: str) -> None:
                     f"{row.rmse:.8f}",
                     f"{row.smape:.8f}",
                     f"{row.mase:.8f}",
+                    row.extra,
                 ]
             )
 
@@ -862,6 +1123,7 @@ def write_summary_markdown(
     path: str,
     args: argparse.Namespace,
     covariate_names: Sequence[str],
+    candidate_freq_lines: str = "",
 ) -> None:
     best = aggregate_rows[0] if aggregate_rows else None
     seasonal = next((row for row in aggregate_rows if row.model == "SeasonalNaive"), None)
@@ -883,11 +1145,13 @@ Generated by `benchmark_5gc_forecasting.py`.
 - Stride: `{args.stride}` step(s)
 - Train ratio: `{args.train_ratio}`
 - Seasonal period: `{args.seasonal_period}` step(s)
-- Covariates used by EventAwareRidge: `{", ".join(covariate_names) if covariate_names else "none"}`
+- Covariates used by EventAwareRidge / SignedEventAwareRidge: `{", ".join(covariate_names) if covariate_names else "none"}`
 - Dataset: `{"synthetic 5G Core KPI data" if not args.input_csv else args.input_csv}`
 - Max series: `{args.max_series if args.max_series else "all"}`
-- DREAM-TS calibrated ensemble enabled: `{args.include_calibrated}`
-- DREAM-TS calibrated preset: `{args.calibrated_preset}`
+- V5G-Core-TS calibrated router enabled: `{args.include_calibrated}`
+- V5G-Core-TS calibrated preset: `{args.calibrated_preset}`
+- GlobalBest baseline enabled: `{args.include_global_best}`
+- SimpleEnsemble baseline enabled: `{args.include_simple_ensemble}` (weighting: `{args.ensemble_weighting}`)
 - Toto 2.0 enabled: `{args.include_toto}`
 - Toto 2.0 model: `{args.toto_model_id if args.include_toto else "n/a"}`
 - Toto 2.0 context length: `{args.toto_context_length if args.include_toto else "n/a"}`
@@ -896,18 +1160,31 @@ Generated by `benchmark_5gc_forecasting.py`.
 
 {markdown_table(aggregate_rows)}
 
+## Candidate Selection Frequency
+
+{candidate_freq_lines if candidate_freq_lines else "(no router-family model enabled)"}
+
 ## Per-Series Results
 
 {markdown_table(per_series_rows, include_series=True)}
 
 ## Interpretation
 
-`EventAwareRidge` is the implemented improvement direction. It uses the same lag,
-rolling, seasonal, and calendar features as `LagRidge`, then adds operational
-covariates that are realistic in 5G Core/NWDAF workflows: traffic-load forecast,
-planned deployment windows, autoscaling windows, failover windows, and maintenance
-windows. A consistent gain over `LagRidge` indicates that event/context features
-carry useful signal beyond historical KPI values alone.
+`EventAwareRidge` (standalone baseline) and `SignedEventAwareRidge` (router
+candidate) use the same lag, rolling, seasonal, and calendar features as
+`LagRidge`, then add operational covariates that are realistic in 5G
+Core/NWDAF workflows: traffic-load forecast, planned deployment windows,
+autoscaling windows, failover windows, and maintenance windows. A consistent
+gain over `LagRidge` indicates that event/context features carry useful
+signal beyond historical KPI values alone. On datasets without covariates
+(BOOM, ETT), `EventAwareRidge` degenerates to `LagRidge` and
+`SignedEventAwareRidge` is not added to the router's candidate pool.
+
+`GlobalBest` picks one fixed candidate for the whole dataset (by aggregate
+validation MAE); `SimpleEnsembleUniform`/`SimpleEnsembleWeighted` blend all
+candidates per series instead of selecting one. Comparing these against
+`V5G-Core-TS` (per-series routing) shows whether routing's
+per-series selection is actually earning its complexity.
 
 For real 5G Core data, only pass covariates that are known or forecastable at
 prediction time. Scheduled maintenance and deployments are usually known; future
@@ -921,12 +1198,24 @@ started.
 def print_aggregate(rows: Sequence[MetricRow]) -> None:
     print("Aggregate benchmark results")
     print("-" * 96)
-    print(f"{'rank':>4}  {'model':<18} {'n':>8} {'mae':>12} {'rmse':>12} {'smape':>10} {'mase':>10}")
+    print(f"{'rank':>4}  {'model':<22} {'n':>8} {'mae':>12} {'rmse':>12} {'smape':>10} {'mase':>10}")
     for rank, row in enumerate(rows, start=1):
         print(
-            f"{rank:>4}  {row.model:<18} {row.n_predictions:>8} "
+            f"{rank:>4}  {row.model:<22} {row.n_predictions:>8} "
             f"{row.mae:>12.4f} {row.rmse:>12.4f} {row.smape:>10.2f} {row.mase:>10.4f}"
         )
+
+
+def print_candidate_frequency(rows: Sequence[MetricRow], model_names: Sequence[str]) -> None:
+    for model_name in model_names:
+        freq = candidate_selection_frequency(rows, model_name)
+        if not freq:
+            continue
+        print()
+        print(f"Candidate selection frequency for {model_name}")
+        print("-" * 60)
+        for name, count, pct in freq:
+            print(f"  {name:<24} {count:>8}  ({pct:5.2f}%)")
 
 
 def select_series_subset(series_list: Sequence[SeriesData], max_series: int) -> List[SeriesData]:
@@ -949,10 +1238,16 @@ def select_series_subset(series_list: Sequence[SeriesData], max_series: int) -> 
 
 
 def build_model_factories(
+    series_list: Sequence[SeriesData],
     seasonal_period: int,
     covariate_names: Sequence[str],
     alpha: float,
+    train_ratio: float,
+    horizon: int,
     include_calibrated: bool,
+    include_global_best: bool,
+    include_simple_ensemble: bool,
+    ensemble_weighting: str,
     include_toto: bool,
     calibrated_preset: str,
     toto_model_id: str,
@@ -990,11 +1285,50 @@ def build_model_factories(
     if include_calibrated:
         factories.append(
             (
-                "DREAM-TS+Calibrated",
+                "V5G-Core-TS",
                 lambda: ValidationRouterForecast(
                     seasonal_period=seasonal_period,
                     alpha=alpha,
                     preset=calibrated_preset,
+                    covariate_names=covariate_names,
+                ),
+            )
+        )
+    if include_global_best:
+        chosen_name = select_global_best_candidate(
+            series_list=series_list,
+            seasonal_period=seasonal_period,
+            alpha=alpha,
+            preset=calibrated_preset,
+            covariate_names=covariate_names,
+            validation_ratio=0.25,
+            horizon=horizon,
+            train_ratio=train_ratio,
+        )
+        print(f"GlobalBest: selected candidate '{chosen_name}' for the whole dataset "
+              f"(by aggregate validation MAE across all series).")
+
+        def _make_global_best(name=chosen_name):
+            model = GlobalBestForecast(
+                seasonal_period=seasonal_period,
+                alpha=alpha,
+                preset=calibrated_preset,
+                covariate_names=covariate_names,
+            )
+            model.set_global_choice(name)
+            return model
+
+        factories.append(("GlobalBest", _make_global_best))
+    if include_simple_ensemble:
+        factories.append(
+            (
+                "SimpleEnsemble",
+                lambda: SimpleEnsembleForecast(
+                    seasonal_period=seasonal_period,
+                    alpha=alpha,
+                    preset=calibrated_preset,
+                    covariate_names=covariate_names,
+                    weighting=ensemble_weighting,
                 ),
             )
         )
@@ -1043,8 +1377,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seasonal-period", type=positive_int, default=288, help="Seasonal period in time steps.")
     parser.add_argument("--ridge-alpha", type=float, default=2.0, help="Ridge regularization strength.")
     parser.add_argument("--max-series", type=int, default=0, help="Deterministically subsample at most this many series. Use 0 for all series.")
-    parser.add_argument("--include-calibrated", action="store_true", help="Include DREAM-TS validation-calibrated ensemble benchmark.")
-    parser.add_argument("--calibrated-preset", choices=["full", "fast"], default="full", help="Candidate set for DREAM-TS calibrated ensemble.")
+    parser.add_argument("--include-calibrated", action="store_true", help="Include V5G-Core-TS validation-calibrated router benchmark.")
+    parser.add_argument("--calibrated-preset", choices=["full", "fast"], default="full", help="Candidate set for V5G-Core-TS calibrated router.")
+    parser.add_argument("--include-global-best", action="store_true", help="Include GlobalBest baseline: one fixed candidate for the whole dataset, chosen by aggregate validation MAE.")
+    parser.add_argument("--include-simple-ensemble", action="store_true", help="Include SimpleEnsemble baseline: blends all router candidates per series instead of selecting one.")
+    parser.add_argument("--ensemble-weighting", choices=["uniform", "inverse_mae"], default="inverse_mae", help="How SimpleEnsemble combines candidate forecasts.")
     parser.add_argument("--include-toto", action="store_true", help="Include Toto 2.0 zero-shot benchmark.")
     parser.add_argument("--toto-model-id", default="Datadog/Toto-2.0-4m", help="Toto 2.0 model id or local path.")
     parser.add_argument("--toto-context-length", type=positive_int, default=512, help="Toto context length in steps.")
@@ -1090,10 +1427,16 @@ def main() -> None:
 
     toto_decode_block_size = args.toto_decode_block_size if args.toto_decode_block_size > 0 else None
     model_factories = build_model_factories(
+        series_list=series_list,
         seasonal_period=args.seasonal_period,
         covariate_names=covariate_names,
         alpha=args.ridge_alpha,
+        train_ratio=args.train_ratio,
+        horizon=args.horizon,
         include_calibrated=args.include_calibrated,
+        include_global_best=args.include_global_best,
+        include_simple_ensemble=args.include_simple_ensemble,
+        ensemble_weighting=args.ensemble_weighting,
         include_toto=args.include_toto,
         calibrated_preset=args.calibrated_preset,
         toto_model_id=args.toto_model_id,
@@ -1118,19 +1461,36 @@ def main() -> None:
     aggregate_rows = aggregate_metrics(all_rows)
     result_rows = aggregate_rows + sorted(all_rows, key=lambda row: (row.series_id, row.mae))
     write_results_csv(result_rows, os.path.join(args.output_dir, "benchmark_5gc_forecasting.csv"))
+
+    router_family_models = [name for name in ("V5G-Core-TS",) if args.include_calibrated]
+    write_candidate_frequency_csv(
+        all_rows, router_family_models, os.path.join(args.output_dir, "candidate_selection_frequency.csv")
+    )
+    candidate_freq_lines = ""
+    for model_name in router_family_models:
+        freq = candidate_selection_frequency(all_rows, model_name)
+        if not freq:
+            continue
+        candidate_freq_lines += f"\n**{model_name}**\n\n| Candidate | Count | % |\n|---|---:|---:|\n"
+        candidate_freq_lines += "\n".join(f"| {name} | {count} | {pct:.2f}% |" for name, count, pct in freq)
+        candidate_freq_lines += "\n"
+
     write_summary_markdown(
         aggregate_rows=aggregate_rows,
         per_series_rows=sorted(all_rows, key=lambda row: (row.series_id, row.mae)),
         path=os.path.join(args.output_dir, "benchmark_summary.md"),
         args=args,
         covariate_names=covariate_names,
+        candidate_freq_lines=candidate_freq_lines,
     )
     print_aggregate(aggregate_rows)
+    print_candidate_frequency(all_rows, router_family_models)
     print()
     print(f"Wrote: {os.path.join(args.output_dir, 'benchmark_5gc_forecasting.csv')}")
     if not args.input_csv:
         print(f"Wrote: {os.path.join(args.output_dir, 'synthetic_5gc_timeseries.csv')}")
     print(f"Wrote: {os.path.join(args.output_dir, 'benchmark_summary.md')}")
+    print(f"Wrote: {os.path.join(args.output_dir, 'candidate_selection_frequency.csv')}")
 
 
 if __name__ == "__main__":

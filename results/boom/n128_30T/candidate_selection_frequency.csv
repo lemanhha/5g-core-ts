@@ -1,0 +1,16 @@
+model,candidate,count,percentage
+V5G-Core-TS,SignedLast,36,28.12
+V5G-Core-TS,SignedMedian12,20,15.62
+V5G-Core-TS,SignedMedian3,18,14.06
+V5G-Core-TS,SignedMedian6,12,9.38
+V5G-Core-TS,SignedMedian24,8,6.25
+V5G-Core-TS,SignedMean3,8,6.25
+V5G-Core-TS,SignedMedian48,7,5.47
+V5G-Core-TS,DenseSignedRidge50,4,3.12
+V5G-Core-TS,LongSignedRidge50,4,3.12
+V5G-Core-TS,SignedMedian288,4,3.12
+V5G-Core-TS,SignedMean6,2,1.56
+V5G-Core-TS,SignedMedian96,2,1.56
+V5G-Core-TS,LongSignedRidge10,1,0.78
+V5G-Core-TS,DenseSignedRidge0.1,1,0.78
+V5G-Core-TS,SignedSeasonalMean2,1,0.78
