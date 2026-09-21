@@ -1,2 +1,42 @@
+nohup: ignoring input
 /usr/local/lib/python3.12/dist-packages/gluonts/json.py:102: UserWarning: Using `json`-module for json-handling. Consider installing one of `orjson`, `ujson` to speed up serialization and deserialization.
   warnings.warn(
+GlobalBest: selected candidate 'SignedMedian12' for the whole dataset (by aggregate validation MAE across all series).
+Aggregate benchmark results
+------------------------------------------------------------------------------------------------
+rank  model                         n          mae         rmse      smape       mase
+   1  Toto-2.0-4m              604020       0.1809       0.5616      37.21 935602.2874
+   2  V5G-Core-TS              604020       0.2173       0.6337      41.33 1048743.4020
+   3  GlobalBest               604020       0.2312       0.6507      42.41 943310.2089
+   4  SimpleEnsembleWeighted   604020       0.2327       0.6086      48.94 1212328.1493
+   5  LagRidge                 604020       0.4089       0.7419     147.48 943310.8278
+   6  EventAwareRidge          604020       0.4089       0.7419     147.48 943310.8278
+   7  Naive                    604020       0.4411       0.8071     145.69 943405.8272
+   8  SeasonalNaive            604020       0.5800       1.1315     154.95 943618.8275
+
+Candidate selection frequency for V5G-Core-TS
+------------------------------------------------------------
+  SignedLast                     21  (16.41%)
+  SignedMedian12                 18  (14.06%)
+  DenseSignedRidge50             16  (12.50%)
+  SignedMedian6                  16  (12.50%)
+  SignedMedian24                 12  ( 9.38%)
+  SignedMedian48                  7  ( 5.47%)
+  SignedMean3                     6  ( 4.69%)
+  SignedMedian3                   6  ( 4.69%)
+  DenseSignedRidge0.1             4  ( 3.12%)
+  SignedMedian288                 4  ( 3.12%)
+  LongSignedRidge50               3  ( 2.34%)
+  SignedMean6                     3  ( 2.34%)
+  SignedMedian96                  3  ( 2.34%)
+  SignedSeasonalMean2             2  ( 1.56%)
+  LongSignedRidge1                2  ( 1.56%)
+  SignedMean24                    1  ( 0.78%)
+  SignedSeasonal                  1  ( 0.78%)
+  SignedMean288                   1  ( 0.78%)
+  LongSignedRidge0.1              1  ( 0.78%)
+  DenseSignedRidge10              1  ( 0.78%)
+
+Wrote: results/boom/n128_5T/benchmark_5gc_forecasting.csv
+Wrote: results/boom/n128_5T/benchmark_summary.md
+Wrote: results/boom/n128_5T/candidate_selection_frequency.csv
